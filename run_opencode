@@ -126,7 +126,6 @@ mkdir -p "$CONFIG_DIR"
 # gpg-agent; doing this first prevents the agent from inheriting the lock fd.
 OWUI_URL=$(pass show env/OWUI_URL)
 OWUI_TOKEN=$(pass show env/OWUI_TOKEN)
-GRAFANA_SERVICE_ACCOUNT_TOKEN=$(pass show env/GRAFANA_SERVICE_ACCOUNT_TOKEN)
 
 # Only one kernel may write a volume's SQLite database. Hold this lock for the
 # lifetime of the sandbox. If another run from this directory already holds it,
@@ -167,7 +166,6 @@ MSB_ARGS=(
   -e XDG_STATE_HOME=/home/node/ocdata/state
   -e OWUI_URL="$OWUI_URL"
   -e OWUI_TOKEN="$OWUI_TOKEN"
-  -e GRAFANA_SERVICE_ACCOUNT_TOKEN="$GRAFANA_SERVICE_ACCOUNT_TOKEN"
 )
 
 if [ "$PERSISTENT" = "1" ]; then
