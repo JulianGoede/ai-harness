@@ -2,5 +2,21 @@
   "$schema": "https://opencode.ai/v2/cli.json",
   "tabs": {
     "mode": "off"
+  },
+  "session": {
+    "sidebar": "hide"
+  },
+  "mouse": false,
+  "terminal": {
+    "copy": "select"
+  },
+  "prompt": {
+    "paste": "compact"
+  },
+  "keybinds": {
+    "leader": "ctrl+space"
+  },
+  "leader": {
+    "timeout": 2000
   }
 }
