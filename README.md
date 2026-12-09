@@ -42,8 +42,42 @@ across separate kernels (host plus sandbox, or two sandboxes) corrupts it.
 
 ## Reaching host services (opt-in)
 
-The sandbox cannot reach the host by default. If you ever need to resolve host
-ports from inside the sandbox, opt in for that run:
+The sandbox cannot reach the host by default. To allow one known service, name
+its host TCP port in `MSB_HOST_PORTS`. For example, a Grafana MCP server
+listening on host port 11204:
+
+```sh
+MSB_HOST_PORTS=11204 run_opencode
+```
+
+Inside the sandbox, address the host as `host.microsandbox.internal`, not
+`127.0.0.1` (guest loopback is the sandbox itself). Point the remote MCP server
+at the same path your host client uses; with Streamable HTTP that is usually
+`/mcp`:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "grafana": {
+        "type": "remote",
+        "url": "http://host.microsandbox.internal:11204/mcp",
+        "oauth": false
+      }
+    }
+  }
+}
+```
+
+Edit this in the host config: the sandbox mounts `~/.config/opencode`
+read-only. Drop `oauth: false` or add `headers` if your endpoint requires
+authentication.
+
+`MSB_HOST_PORTS` accepts a comma-separated list (`11204,3000`) and only opens
+those TCP ports. The rest of the host, private/LAN ranges, and metadata
+endpoints stay blocked. This is the preferred option for a known service.
+
+To reach every host port instead, opt in to the broad `host` profile:
 
 ```sh
 MSB_NET="public,host" run_opencode
@@ -55,22 +89,42 @@ Add `private` as well when you also need LAN/private addresses:
 MSB_NET="public,private,host" run_opencode
 ```
 
-Inside the sandbox, address the host as `host.microsandbox.internal`, not
-`127.0.0.1` (guest loopback is the sandbox itself):
-
-```sh
-curl http://host.microsandbox.internal:11434
-```
-
-> **Warning:** this breaks network isolation. The sandbox can reach every
-> TCP/UDP port on the host machine, including services bound to host loopback.
-> Enable it only for the run that needs it; do not export it globally unless you
-> accept that exposure.
+> **Warning:** the `host` profile breaks network isolation. The sandbox can
+> reach every TCP/UDP port on the host machine, including services bound to
+> host loopback. Prefer `MSB_HOST_PORTS`; enable the full profile only for the
+> run that needs it, and do not export it globally unless you accept that
+> exposure.
 
 This is egress only (sandbox → host). It does not publish sandbox ports to the
 host or share the host network namespace. For inbound traffic, `run_opencode`
 does not pass `-p` today; use `msb modify <sandbox> -p ...` on a running sandbox
 if needed.
+
+## Outbound proxy (opt-in)
+
+To route sandbox egress through a proxy running on the host, set `MSB_PROXY`.
+msb supports HTTP CONNECT, SOCKS4, and SOCKS5 proxies (local sandboxes only):
+
+```sh
+MSB_PROXY=http://127.0.0.1:3128 run_opencode
+MSB_PROXY=socks5://127.0.0.1:1080 run_opencode
+```
+
+Use an IP address and port, not a hostname. microsandbox opens the proxy
+connection from the host side, so the proxy can listen on host loopback and does
+not need a `MSB_HOST_PORTS` exception. The guest still connects to its normal
+destination; traffic is routed through the proxy after the normal DNS and egress
+policy checks.
+
+- One proxy per sandbox.
+- HTTP CONNECT and SOCKS4 carry TCP only; SOCKS5 also carries non-DNS UDP.
+- DNS uses microsandbox's DNS forwarder, not the proxy.
+- Connections to `host.microsandbox.internal` bypass the proxy, so host
+  services still need `MSB_HOST_PORTS` (or the `host` profile).
+- This script forwards the proxy URL only. Authenticated proxies need the
+  matching msb flags (`--http-connect-username`,
+  `--http-connect-password-env`, `--socks5-username`,
+  `--socks5-password-env`, or `--socks4-user-id`) added to `MSB_ARGS`.
 
 ## Parallel runs
 
@@ -132,7 +186,11 @@ disk, and a 16G OpenCode volume. Override with:
 - `MSB_ROOT_DISK` (default `16G`)
 - `MSB_DOCKER_DISK` (default `20G`; Docker/containerd data disk)
 - `MSB_NET` (default `public`; set `public,private` if `OWUI_URL` is on a
-  private network, or add `host` to reach host services — see above)
+  private network, or add `host` to reach all host services — see above)
+- `MSB_HOST_PORTS` (default empty; comma-separated host TCP ports to allow,
+  e.g. `11204` for a Grafana MCP server — see above)
+- `MSB_PROXY` (default empty; outbound proxy URL such as
+  `http://127.0.0.1:3128` — see above)
 - `UV_SYNC` (default `false`; set `true` to sync Python dependencies on start)
 - `OPENCODE_IMAGE` (host image, default `opencode`)
 - `MSB_IMAGE` (msb image reference, default `opencode:local`)

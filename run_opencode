@@ -21,6 +21,8 @@ set -euo pipefail
 #   MSB_ROOT_DISK        root disk size (default: 16G)
 #   MSB_DOCKER_DISK      private Docker data disk size (default: 20G)
 #   MSB_NET              network profile (default: public)
+#   MSB_HOST_PORTS       comma-separated host TCP ports to allow (default: none)
+#   MSB_PROXY            outbound proxy URL, e.g. http://127.0.0.1:3128
 #   UV_SYNC              run `uv sync` on start (default: false)
 #   OPENCODE_DISK        OpenCode volume size at creation (default: 16G)
 #
@@ -81,6 +83,29 @@ MEM="${MSB_MEM:-8G}"
 ROOT_DISK="${MSB_ROOT_DISK:-16G}"
 DOCKER_DISK="${MSB_DOCKER_DISK:-20G}"
 NET="${MSB_NET:-public}"
+HOST_PORTS="${MSB_HOST_PORTS:-}"
+PROXY="${MSB_PROXY:-}"
+
+# Validate host-port exceptions before importing the image or taking the lock.
+# Build the msb rules here so the raw list is parsed exactly once.
+HOST_RULES=()
+if [ -n "$HOST_PORTS" ]; then
+  set -f
+  for port in ${HOST_PORTS//,/ }; do
+    case "$port" in
+      ''|*[!0-9]*) die "MSB_HOST_PORTS must contain TCP port numbers: '$port'" ;;
+    esac
+    if [ "${#port}" -gt 5 ]; then
+      die "MSB_HOST_PORTS port out of range: $port"
+    fi
+    port_num=$((10#$port))
+    if [ "$port_num" -lt 1 ] || [ "$port_num" -gt 65535 ]; then
+      die "MSB_HOST_PORTS port out of range: $port"
+    fi
+    HOST_RULES+=(--net-rule "allow@host:tcp:$port_num")
+  done
+  set +f
+fi
 
 if ! "$CONTAINER_ENGINE" image inspect "$HOST_IMAGE" >/dev/null 2>&1; then
   echo "Error: image '$HOST_IMAGE' not found in $CONTAINER_ENGINE." >&2
@@ -159,6 +184,20 @@ MSB_ARGS=(
   --memory "$MEM"
   --root-disk "$ROOT_DISK"
   --net "$NET"
+)
+
+# Allow only the named host ports. The broad `host` profile already covers
+# them, so skip duplicate rules when it is selected.
+case ",$NET," in
+  *,host,*|*,all,*) ;;
+  *) [ "${#HOST_RULES[@]}" -eq 0 ] || MSB_ARGS+=("${HOST_RULES[@]}") ;;
+esac
+
+if [ -n "$PROXY" ]; then
+  MSB_ARGS+=(--proxy "$PROXY")
+fi
+
+MSB_ARGS+=(
   -e HOST_UID="$HOST_UID"
   -e HOST_GID="$HOST_GID"
   -e UV_SYNC="${UV_SYNC:-false}"
