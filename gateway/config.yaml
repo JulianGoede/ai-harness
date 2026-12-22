@@ -1,0 +1,39 @@
+# Mirrors opencode_template.jsonc -> providers.owui.models.
+# model_name           = ID OpenCode sends to the gateway
+# litellm_params.model = what the gateway sends upstream
+#
+# Upstream path: msb -> litellm (this file) -> openwebui -> litellm -> vllm
+model_list:
+  - model_name: vllm/ds1214
+    litellm_params:
+      model: openai/experimental.s4:deepseek-ai/DeepSeek-V4.1-Flash-1214
+      api_base: os.environ/OWUI_URL
+      api_key: os.environ/OWUI_TOKEN
+    model_info:
+      supports_vision: true
+
+  - model_name: vllm/generic
+    litellm_params:
+      model: openai/vllm/generic
+      api_base: os.environ/OWUI_URL
+      api_key: os.environ/OWUI_TOKEN
+    model_info:
+      supports_vision: true
+
+  - model_name: vllm/coding
+    litellm_params:
+      model: openai/vllm/coding
+      api_base: os.environ/OWUI_URL
+      api_key: os.environ/OWUI_TOKEN
+    model_info:
+      max_input_tokens: 900000
+      max_output_tokens: 32000
+      supports_vision: true
+
+litellm_settings:
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: true
+  supported_db_objects: ["mcp"]

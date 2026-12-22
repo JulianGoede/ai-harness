@@ -1,0 +1,58 @@
+name: opencode-gateway
+
+services:
+  postgres:
+    image: postgres:19-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-litellm}
+      POSTGRES_DB: litellm
+    volumes:
+      # Postgres 18+ stores data under /var/lib/postgresql/<major>/docker,
+      # so the volume belongs on the parent directory.
+      - litellm-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  litellm:
+    build:
+      context: .
+    image: opencode-litellm-gateway:local
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Host loopback only. The sandbox reaches this via host.microsandbox.internal.
+      - "127.0.0.1:${LITELLM_PORT:-11599}:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-opencode-local}
+      # Stable key: it encrypts provider credentials stored in the database.
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:-sk-opencode-salt-local}
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:-litellm}@postgres:5432/litellm
+      # run_gateway exports these. The empty defaults keep read-only commands
+      # (logs, ps, down, config) working without secrets; entrypoint.sh rejects
+      # an `up` that reaches the container without them.
+      OWUI_URL: ${OWUI_URL:-}
+      OWUI_TOKEN: ${OWUI_TOKEN:-}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./entrypoint.sh:/app/entrypoint.sh:ro
+    extra_hosts:
+      # Lets the container call an OWUI running on the host.
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+volumes:
+  litellm-db:

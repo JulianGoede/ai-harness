@@ -21,7 +21,11 @@ set -euo pipefail
 #   MSB_ROOT_DISK        root disk size (default: 16G)
 #   MSB_DOCKER_DISK      private Docker data disk size (default: 20G)
 #   MSB_NET              network profile (default: public)
-#   MSB_HOST_PORTS       comma-separated host TCP ports to allow (default: none)
+#   MSB_HOST_PORTS       extra host TCP ports to allow (default: none)
+#   LITELLM_PORT         host port of the LiteLLM gateway (default: 11599)
+#   LITELLM_MASTER_KEY   host-only gateway admin key, used to mint a temporary
+#                        sandbox key (default: sk-opencode-local; must match the
+#                        gateway's key; never passed into the sandbox)
 #   MSB_PROXY            outbound proxy URL, e.g. http://127.0.0.1:3128
 #   UV_SYNC              run `uv sync` on start (default: false)
 #   OPENCODE_DISK        OpenCode volume size at creation (default: 16G)
@@ -60,6 +64,143 @@ sha256_hex() {
   fi
 }
 
+gateway_not_running() {
+  cat >&2 <<EOF
+Error: LiteLLM gateway is not running on 127.0.0.1:${GATEWAY_PORT}.
+
+The sandbox gets model access through the gateway. Start it first:
+  run_gateway          # or: make gateway-up
+
+On first start, run_gateway needs OWUI_URL and OWUI_TOKEN, either
+exported in your shell or stored in pass:
+  pass show env/OWUI_URL
+  pass show env/OWUI_TOKEN
+
+The first start can take a minute while LiteLLM applies database migrations.
+EOF
+  exit 1
+}
+
+gateway_unhealthy() {
+  local detail="$1" url
+  url="http://127.0.0.1:${GATEWAY_PORT}/health/liveliness"
+  cat >&2 <<EOF
+Error: Something is answering on 127.0.0.1:${GATEWAY_PORT}, but the LiteLLM
+       gateway health check failed${detail}.
+
+  Health endpoint: ${url}
+  Gateway logs:    run_gateway logs litellm
+
+Wait for startup to finish or check the logs. If another service is using
+port ${GATEWAY_PORT}, stop it or set LITELLM_PORT consistently for both
+run_gateway and run_opencode.
+EOF
+  exit 1
+}
+
+require_gateway() {
+  local url rc code
+  url="http://127.0.0.1:${GATEWAY_PORT}/health/liveliness"
+
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null) && rc=0 || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$code" = "200" ]; then
+      return 0
+    fi
+    # curl exit code 7 means it could not connect at all.
+    if [ "$rc" -eq 7 ]; then
+      gateway_not_running
+    fi
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
+      gateway_unhealthy " (HTTP ${code})"
+    fi
+    gateway_unhealthy ""
+  fi
+
+  if command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=3 --tries=1 -O /dev/null "$url" >/dev/null 2>&1 && return 0
+    rc=$?
+    # wget exit code 8 means the server answered with an error response.
+    if [ "$rc" -eq 8 ]; then
+      gateway_unhealthy ""
+    fi
+    gateway_not_running
+  fi
+
+  die "curl or wget is required to check the LiteLLM gateway health at ${url}."
+}
+
+litellm_admin_post() {
+  local url="$1" body="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 10 -X POST "$url" \
+      -H "Authorization: Bearer ${GATEWAY_ADMIN_KEY}" \
+      -H "Content-Type: application/json" \
+      -d "$body"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=10 --tries=1 -O - \
+      --header="Authorization: Bearer ${GATEWAY_ADMIN_KEY}" \
+      --header="Content-Type: application/json" \
+      --post-data="$body" "$url"
+  else
+    die "curl or wget is required to manage temporary LiteLLM keys."
+  fi
+}
+
+sandbox_model_list_json() {
+  local config="$REPO_DIR/gateway/config.yaml" model json="" sep=""
+  while IFS= read -r model; do
+    case "$model" in
+      ''|*[!A-Za-z0-9._/-]*) die "Invalid model name in $config: '$model'" ;;
+    esac
+    json+="$sep\"$model\""
+    sep=","
+  done < <(sed -n 's/^[[:space:]]*-[[:space:]]*model_name:[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$config")
+  [ -n "$json" ] || die "No model names found in $config."
+  printf '[%s]' "$json"
+}
+
+create_sandbox_key() {
+  local url body response run_id
+  run_id="${hash}-$(date +%s)-$$-${RANDOM}"
+  url="http://127.0.0.1:${GATEWAY_PORT}/key/generate"
+  body=$(printf \
+    '{"key_alias":"opencode-sandbox-%s","models":%s,"allowed_routes":["llm_api_routes"],"metadata":{"opencode_project":"%s","opencode_project_hash":"%s"}}' \
+    "$run_id" "$(sandbox_model_list_json)" "$slug" "$hash")
+  response=$(litellm_admin_post "$url" "$body") ||
+    die "Failed to create a temporary LiteLLM key. Check that the gateway is running and that LITELLM_MASTER_KEY matches run_gateway."
+  if [[ "$response" =~ \"key\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+    SANDBOX_KEY="${BASH_REMATCH[1]}"
+  fi
+  [ -n "${SANDBOX_KEY:-}" ] || die "Gateway did not return a temporary LiteLLM key."
+  case "$SANDBOX_KEY" in
+    *[!A-Za-z0-9._-]*) die "Gateway returned an unexpected API key format." ;;
+  esac
+}
+
+delete_sandbox_key() {
+  local key="$1" url body
+  [ -n "$key" ] || return 0
+  url="http://127.0.0.1:${GATEWAY_PORT}/key/delete"
+  body=$(printf '{"keys":["%s"]}' "$key")
+  litellm_admin_post "$url" "$body" >/dev/null
+}
+
+cleanup_sandbox_key() {
+  local key="${SANDBOX_KEY:-}"
+  SANDBOX_KEY=""
+  [ -n "$key" ] || return 0
+  delete_sandbox_key "$key" ||
+    echo "Warning: failed to delete temporary LiteLLM key. Delete leftover opencode-sandbox-* keys from the Admin UI." >&2
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM
+  cleanup_sandbox_key || true
+  exit "$rc"
+}
+
 REPO_DIR=$(resolve_repo_dir)
 
 if ! command -v msb >/dev/null 2>&1; then
@@ -85,6 +226,27 @@ DOCKER_DISK="${MSB_DOCKER_DISK:-20G}"
 NET="${MSB_NET:-public}"
 HOST_PORTS="${MSB_HOST_PORTS:-}"
 PROXY="${MSB_PROXY:-}"
+
+# The host-side LiteLLM gateway is required for model access. Allow only its
+# single loopback port; the rest of the host stays blocked.
+GATEWAY_PORT="${LITELLM_PORT:-11599}"
+GATEWAY_ADMIN_KEY="${LITELLM_MASTER_KEY:-sk-opencode-local}"
+SANDBOX_KEY=""
+# Keep the admin key out of the environment inherited by child processes; it is
+# only used by the host-side API calls that mint and delete the sandbox key.
+unset LITELLM_MASTER_KEY || true
+case "$GATEWAY_PORT" in
+  ''|*[!0-9]*) die "LITELLM_PORT must be a TCP port number: '$GATEWAY_PORT'" ;;
+esac
+if [ "${#GATEWAY_PORT}" -gt 5 ] ||
+  [ "$((10#$GATEWAY_PORT))" -lt 1 ] || [ "$((10#$GATEWAY_PORT))" -gt 65535 ]; then
+  die "LITELLM_PORT port out of range: $GATEWAY_PORT"
+fi
+require_gateway
+case ",$HOST_PORTS," in
+  *",$GATEWAY_PORT,"*) ;;
+  *) HOST_PORTS="${HOST_PORTS:+$HOST_PORTS,}$GATEWAY_PORT" ;;
+esac
 
 # Validate host-port exceptions before importing the image or taking the lock.
 # Build the msb rules here so the raw list is parsed exactly once.
@@ -147,11 +309,6 @@ case "$CONFIG_DIR" in
 esac
 mkdir -p "$CONFIG_DIR"
 
-# Resolve secrets before taking the volume lock. `pass` can start a persistent
-# gpg-agent; doing this first prevents the agent from inheriting the lock fd.
-OWUI_URL=$(pass show env/OWUI_URL)
-OWUI_TOKEN=$(pass show env/OWUI_TOKEN)
-
 # Only one kernel may write a volume's SQLite database. Hold this lock for the
 # lifetime of the sandbox. If another run from this directory already holds it,
 # fall back to an ephemeral database instead of creating another volume.
@@ -197,14 +354,25 @@ if [ -n "$PROXY" ]; then
   MSB_ARGS+=(--proxy "$PROXY")
 fi
 
+# Mint a fresh, restricted LiteLLM virtual key for this run. It is deleted on
+# exit; orphaned keys from forced shutdowns are harmless and can be pruned
+# separately. The master key never enters the sandbox.
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+create_sandbox_key
+
 MSB_ARGS+=(
   -e HOST_UID="$HOST_UID"
   -e HOST_GID="$HOST_GID"
   -e UV_SYNC="${UV_SYNC:-false}"
   -e XDG_DATA_HOME=/home/node/ocdata/data
   -e XDG_STATE_HOME=/home/node/ocdata/state
-  -e OWUI_URL="$OWUI_URL"
-  -e OWUI_TOKEN="$OWUI_TOKEN"
+  # Compatibility variables used by opencode_template.jsonc and existing
+  # configs. They point at the gateway; real upstream credentials never enter
+  # the sandbox.
+  -e OWUI_URL="http://host.microsandbox.internal:${GATEWAY_PORT}/v1"
+  -e OWUI_TOKEN="$SANDBOX_KEY"
 )
 
 if [ "$PERSISTENT" = "1" ]; then

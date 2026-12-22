@@ -1,4 +1,4 @@
-.PHONY: all clean opencode install
+.PHONY: all clean opencode install gateway-build gateway-up
 
 MAKEFILE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 # Determine container engine (podman or docker)
@@ -19,7 +19,7 @@ ifeq ($(CONTAINER_ENGINE),)
 $(error No container engine (podman/docker) found in PATH)
 endif
 
-all: opencode install
+all: opencode install gateway-build
 
 opencode:
 	@echo "Building opencode"
@@ -30,13 +30,21 @@ opencode:
 		-t opencode .
 
 install:
-	@echo "Add run_opencode to ~/.local/bin"
+	@echo "Add run_opencode and run_gateway to ~/.local/bin"
 	mkdir -p "$(HOME)/.local/bin"
-	chmod +x "$(MAKEFILE_DIR)/run_opencode"
+	chmod +x "$(MAKEFILE_DIR)/run_opencode" "$(MAKEFILE_DIR)/run_gateway"
 	ln -sfn "$(MAKEFILE_DIR)/run_opencode" "$(HOME)/.local/bin/run_opencode"
+	ln -sfn "$(MAKEFILE_DIR)/run_gateway" "$(HOME)/.local/bin/run_gateway"
 	mkdir -p "$(HOME)/.config/opencode"
 	cp "$(MAKEFILE_DIR)/opencode_template.jsonc" "$(HOME)/.config/opencode/opencode_template.jsonc"
 	touch "$(HOME)/.config/opencode/.gitignore"
+
+gateway-build:
+	@echo "Building LiteLLM gateway"
+	@bash "$(MAKEFILE_DIR)/run_gateway" build
+
+gateway-up:
+	@bash "$(MAKEFILE_DIR)/run_gateway"
 
 clean:
 	@echo "Removing container images"

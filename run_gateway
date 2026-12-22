@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# Run the host-side LiteLLM gateway with Compose.
+#
+# OWUI upstream credentials are read from `pass` when a container must be
+# created and passed to Compose as environment variables, so no .env file is
+# needed:
+#   pass show env/OWUI_URL
+#   pass show env/OWUI_TOKEN
+#
+# Read-only commands skip `pass`, and the compose file defaults the credentials
+# to empty, so plain `docker compose logs/ps/down` work from gateway/ too.
+#
+# The LiteLLM key defaults to `sk-opencode-local` in compose.yaml, and
+# run_opencode passes the same default (or LITELLM_MASTER_KEY) into the
+# sandbox. The stack also runs Postgres for the LiteLLM Admin UI, virtual keys,
+# and spend tracking.
+#
+# Usage:
+#   run_gateway                 # docker compose up -d --build
+#   run_gateway logs -f litellm
+#   run_gateway down            # add -v to delete the database volume
+#
+# Any arguments are forwarded to `docker compose` (or `podman compose`).
+
+resolve_repo_dir() {
+  local src="$0" dir
+  while [ -L "$src" ]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    case "$src" in
+      /*) ;;
+      *) src="$dir/$src" ;;
+    esac
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+gateway_health_url() {
+  printf 'http://127.0.0.1:%s/health/liveliness' "${LITELLM_PORT:-11599}"
+}
+
+wait_for_gateway() {
+  local url timeout start elapsed
+  url=$(gateway_health_url)
+  timeout="${LITELLM_HEALTH_TIMEOUT:-180}"
+
+  case "$timeout" in
+    ''|*[!0-9]*) die "LITELLM_HEALTH_TIMEOUT must be a number of seconds: '$timeout'" ;;
+  esac
+
+  if command -v curl >/dev/null 2>&1; then
+    :
+  elif command -v wget >/dev/null 2>&1; then
+    :
+  else
+    echo "Warning: curl/wget not found; skipping gateway health check." >&2
+    echo "         Check ${url} manually before running run_opencode." >&2
+    return 0
+  fi
+
+  echo "Waiting for LiteLLM gateway to become healthy at ${url} (up to ${timeout}s)..."
+  start=$SECONDS
+  while :; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+        echo "LiteLLM gateway is healthy."
+        return 0
+      fi
+    elif wget -q --timeout=2 --tries=1 -O /dev/null "$url" >/dev/null 2>&1; then
+      echo "LiteLLM gateway is healthy."
+      return 0
+    fi
+
+    elapsed=$((SECONDS - start))
+    if [ "$elapsed" -ge "$timeout" ]; then
+      echo "Error: LiteLLM gateway did not become healthy within ${timeout}s." >&2
+      echo "       Check the logs with: run_gateway logs litellm" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+if command -v docker >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
+  if ! docker info >/dev/null 2>&1; then
+    die "Docker daemon is not running. Start Docker and try again."
+  fi
+elif command -v podman >/dev/null 2>&1; then
+  COMPOSE=(podman compose)
+else
+  die "no container engine (docker/podman) found in PATH."
+fi
+
+if ! "${COMPOSE[@]}" version >/dev/null 2>&1; then
+  die "Compose is required for the LiteLLM gateway, but '${COMPOSE[*]}' is not available. Install Docker Compose (or podman-compose) and try again."
+fi
+
+# Only commands that create a container need the OWUI credentials. Read-only
+# commands (logs, ps, down, ...) must not touch `pass`, and because the compose
+# file defaults these variables to empty they work without a shell export too.
+needs_secrets=0
+if [ "$#" -eq 0 ]; then
+  needs_secrets=1
+else
+  case "$1" in
+    up|create|run) needs_secrets=1 ;;
+  esac
+fi
+
+if [ "$needs_secrets" -eq 1 ]; then
+  if [ -z "${OWUI_URL:-}" ] || [ -z "${OWUI_TOKEN:-}" ]; then
+    command -v pass >/dev/null 2>&1 || die "'pass' not found and OWUI_URL/OWUI_TOKEN are not set."
+  fi
+
+  if [ -z "${OWUI_URL:-}" ]; then
+    OWUI_URL=$(pass show env/OWUI_URL) || die "pass show env/OWUI_URL failed"
+  fi
+  if [ -z "${OWUI_TOKEN:-}" ]; then
+    OWUI_TOKEN=$(pass show env/OWUI_TOKEN) || die "pass show env/OWUI_TOKEN failed"
+  fi
+
+  export OWUI_URL OWUI_TOKEN
+fi
+
+cd "$(resolve_repo_dir)/gateway"
+if [ "$#" -eq 0 ]; then
+  "${COMPOSE[@]}" up -d --build
+  wait_for_gateway
+  exit 0
+fi
+"${COMPOSE[@]}" "$@"
+case "${1:-}" in
+  up) wait_for_gateway ;;
+esac

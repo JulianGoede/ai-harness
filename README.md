@@ -8,13 +8,15 @@ runtime isolation.
 
 1. Install msb: `curl -fsSL https://install.microsandbox.dev | sh`
    (Linux+KVM, macOS Apple Silicon, or Windows WHP). Check with `msb doctor`.
-2. Run `make` — this builds the `opencode` image and installs `run_opencode`
-   into `~/.local/bin`.
-3. Run `run_opencode` from any project directory.
+2. Run `make` — this builds the `opencode` image and the LiteLLM gateway image,
+   and installs `run_opencode` and `run_gateway` into `~/.local/bin`.
+3. Start the gateway once with `run_gateway` (or `make gateway-up`).
+4. Run `run_opencode` from any project directory.
 
 The first run imports the built image into msb; later runs reuse it. After
 `make` rebuilds the image, the next `run_opencode` re-imports the new image
-automatically.
+automatically. `run_opencode` verifies that the gateway is healthy before
+starting the sandbox and prints setup instructions if it is not.
 
 ## What the sandbox can access
 
@@ -42,9 +44,10 @@ across separate kernels (host plus sandbox, or two sandboxes) corrupts it.
 
 ## Reaching host services (opt-in)
 
-The sandbox cannot reach the host by default. To allow one known service, name
-its host TCP port in `MSB_HOST_PORTS`. For example, a Grafana MCP server
-listening on host port 11204:
+The sandbox cannot reach the host by default. The one exception is the LiteLLM
+gateway port, which `run_opencode` always allows (`11599`, or `LITELLM_PORT`).
+To allow another known service, name its host TCP port in `MSB_HOST_PORTS`.
+For example, a Grafana MCP server listening on host port 11204:
 
 ```sh
 MSB_HOST_PORTS=11204 run_opencode
@@ -99,6 +102,54 @@ This is egress only (sandbox → host). It does not publish sandbox ports to the
 host or share the host network namespace. For inbound traffic, `run_opencode`
 does not pass `-p` today; use `msb modify <sandbox> -p ...` on a running sandbox
 if needed.
+
+## LiteLLM gateway
+
+`gateway/` runs a host-side LiteLLM proxy in front of Open WebUI. It includes a
+local PostgreSQL database for the LiteLLM Admin UI, virtual keys, and spend
+tracking. OpenCode in the sandbox uses the proxy as its only provider:
+
+```text
+sandbox -> host.microsandbox.internal:11599 -> litellm -> openwebui -> litellm -> vllm
+                                                   |
+                                                postgres
+```
+
+`run_gateway` reads the OWUI upstream credentials from `pass`, exports them to
+Compose, and starts the stack. No `.env` file is written, so the secrets stay
+out of the checkout. Start it before the sandbox:
+
+```sh
+run_gateway
+run_opencode
+```
+
+The Admin UI is at <http://127.0.0.1:11599/ui>. Sign in with username `admin`
+and the master key `sk-opencode-local`; create a separate `proxy_admin` user
+from there if you want a real login.
+
+Read-only Compose commands work without `pass`:
+
+```sh
+cd gateway
+docker compose logs -f litellm
+docker compose ps
+```
+
+Use `run_gateway` for `up`/`create`/`run`, or export `OWUI_URL` and
+`OWUI_TOKEN` yourself. `run_gateway down -v` also deletes the database volume.
+
+`run_opencode` checks the gateway health endpoint before starting the sandbox
+and exits with instructions if the gateway is not running. It always allows the
+gateway port and mints a fresh LiteLLM virtual key for each run, restricted to
+the configured models and inference/MCP routes. That temporary key is injected
+into the sandbox as `OWUI_TOKEN` and deleted when the sandbox exits; the
+`LITELLM_MASTER_KEY` stays on the host and is never passed into the sandbox.
+Orphaned keys from a forced shutdown do not affect later runs and can be pruned
+with a LiteLLM/Postgres cleanup policy. Set `LITELLM_PORT` (and, if changed,
+`LITELLM_MASTER_KEY`) consistently on both commands.
+
+See `gateway/README.md` for details.
 
 ## Outbound proxy (opt-in)
 
@@ -185,10 +236,19 @@ disk, and a 16G OpenCode volume. Override with:
 - `MSB_MEM` (default `8G`)
 - `MSB_ROOT_DISK` (default `16G`)
 - `MSB_DOCKER_DISK` (default `20G`; Docker/containerd data disk)
-- `MSB_NET` (default `public`; set `public,private` if `OWUI_URL` is on a
-  private network, or add `host` to reach all host services — see above)
-- `MSB_HOST_PORTS` (default empty; comma-separated host TCP ports to allow,
-  e.g. `11204` for a Grafana MCP server — see above)
+- `MSB_NET` (default `public`; add `private` for LAN/private destinations, or
+  `host` to reach all host services — see above)
+- `MSB_HOST_PORTS` (default empty; extra comma-separated host TCP ports to
+  allow, e.g. `11204` for a Grafana MCP server — the LiteLLM gateway port is
+  always added — see above)
+- `LITELLM_PORT` (default `11599`; host port of the LiteLLM gateway — see
+  above)
+- `LITELLM_MASTER_KEY` (default `sk-opencode-local`; host-only gateway admin
+  key used by `run_gateway` and by `run_opencode` to mint/delete per-run
+  sandbox keys; must match the value used by `run_gateway`; never enters the
+  sandbox)
+- `LITELLM_HEALTH_TIMEOUT` (default `180`; seconds `run_gateway` waits for the
+  gateway to become healthy)
 - `MSB_PROXY` (default empty; outbound proxy URL such as
   `http://127.0.0.1:3128` — see above)
 - `UV_SYNC` (default `false`; set `true` to sync Python dependencies on start)
