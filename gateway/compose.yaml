@@ -23,7 +23,6 @@ services:
       context: .
     image: opencode-litellm-gateway:local
     restart: unless-stopped
-    entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     depends_on:
       postgres:
